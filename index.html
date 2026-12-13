@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>원격 전원</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#23292f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="원격 전원">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src wss://broker.hivemq.com:8884 wss://broker.emqx.io:8084">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+  :root { --bg:#23292f; --deep:#171b1f; --lift:#333b43; --line:#3d464f; --text:#eceff1; --sub:#a3aeb8; --good:#73b98a; --warn:#e0a458; --bad:#e2705f; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--text); font:400 17px/1.5 system-ui, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; word-break:keep-all;
+         display:flex; flex-direction:column; padding:max(28px, env(safe-area-inset-top)) 20px max(28px, env(safe-area-inset-bottom)); max-width:520px; margin:0 auto; }
+  h1 { font-size:28px; line-height:1.25; font-weight:700; margin:0 0 6px; }
+  #link { display:flex; align-items:center; gap:9px; color:var(--sub); min-height:26px; }
+  #dot { flex:none; width:10px; height:10px; border-radius:50%; background:var(--sub); }
+  #dot.good { background:var(--good); } #dot.bad { background:var(--bad); }
+  #list { display:flex; flex-direction:column; gap:14px; margin-top:28px; }
+  .pc { display:flex; align-items:center; gap:18px; width:100%; min-height:112px; padding:18px 20px; border:1px solid var(--line); border-radius:14px; background:var(--lift); color:var(--text);
+        font:inherit; text-align:left; cursor:pointer; touch-action:manipulation; transition:background .12s, transform .12s; }
+  .pc:active:not(:disabled) { background:#3f4952; transform:scale(.985); }
+  .pc:focus-visible, button:focus-visible, textarea:focus-visible { outline:3px solid var(--text); outline-offset:2px; }
+  .pc:disabled { cursor:default; }
+  .pc svg { flex:none; width:46px; height:46px; stroke:var(--sub); transition:stroke .2s; }
+  .pc.sent svg { stroke:var(--good); } .pc.fail svg { stroke:var(--warn); }
+  .pc b { display:block; font-size:21px; font-weight:700; }
+  .pc span { display:block; color:var(--sub); font-size:16px; }
+  .pc.busy svg { animation:blink 1s ease-in-out infinite; }
+  @keyframes blink { 50% { opacity:.3; } }
+  @media (prefers-reduced-motion: reduce) { .pc, .pc svg { animation:none; transition:none; } }
+  #join { margin-top:24px; }
+  #join p { margin:0 0 14px; color:var(--sub); }
+  textarea { width:100%; height:92px; padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--deep); color:var(--text); font:16px/1.4 ui-monospace, monospace; resize:none; }
+  #join button { width:100%; min-height:52px; margin-top:12px; border:0; border-radius:10px; background:var(--text); color:#1c2126; font:700 17px system-ui, sans-serif; }
+  #err { color:var(--warn); min-height:26px; margin-top:10px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>원격 전원</h1>
+  <div id="link" role="status"><i id="dot"></i><span id="note">연결하는 중</span></div>
+</header>
+<main id="list" hidden></main>
+<section id="join" hidden>
+  <p>이 폰은 아직 연결되지 않았습니다. PC 화면에 띄운 QR을 폰 카메라로 찍어 주세요.</p>
+  <p>홈 화면 아이콘으로 열었는데 이 화면이 나오면, 연결 주소를 아래에 붙여 넣어도 됩니다.</p>
+  <textarea id="code" aria-label="연결 주소" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+  <button id="save" type="button">연결</button>
+  <div id="err" role="alert"></div>
+</section>
+<script>
+'use strict';
+// 사무실의 C3에게 '켜기' 신호를 보낸다. 글의 꼴은 원격켜기/c3/mq.py와 같다: [때, 번호, 내용]|서명.
+// 이 페이지에는 열쇠가 없다. QR의 # 뒤(서버로 안 가는 자리)로 한 번 받아 이 폰에만 둔다.
+const BROKERS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+const $ = id => document.getElementById(id), enc = new TextEncoder(), dec = new TextDecoder();
+const APPLE = /iPhone|iPad|iPod/.test(navigator.userAgent) || navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+const rnd = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const now = () => Date.now() / 1000;
+const ago = s => s < 90 ? Math.max(0, Math.round(s)) + '초' : s < 5400 ? Math.round(s / 60) + '분' : s < 172800 ? Math.round(s / 3600) + '시간' : Math.round(s / 86400) + '일';
+
+let conf = null, key = null, base = '', links = [], last = null, seen = 0, asked = 0, waits = {};
+
+function readCode(t) {               // '…#글자' 또는 글자만 → {k: 열쇠, p: [PC 이름]} 또는 null
+  try {
+    const s = t.trim().split('#').pop().replace(/-/g, '+').replace(/_/g, '/');
+    const d = JSON.parse(dec.decode(Uint8Array.from(atob(s), c => c.charCodeAt(0))));
+    return /^[0-9a-f]{64}$/.test(d.k) && Array.isArray(d.p) && d.p.length && d.p.every(n => typeof n === 'string') ? d : null;
+  } catch { return null; }
+}
+async function mac(text) { return hex(await crypto.subtle.sign('HMAC', key, enc.encode(text))); }
+async function seal(obj, nonce) {
+  const t = JSON.stringify([Math.floor(now()), nonce, obj]);
+  return t + '|' + await mac('c' + t);
+}
+async function unseal(data) {
+  const s = dec.decode(data), i = s.lastIndexOf('|');
+  if (i < 0 || await mac('s' + s.slice(0, i)) !== s.slice(i + 1)) return null;
+  const [at, , obj] = JSON.parse(s.slice(0, i));
+  return { at, obj };
+}
+
+// ── 중계 서버 하나와의 연결(MQTT 3.1.1, 웹소켓) ──
+const str = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+function packet(head, body) {
+  const out = [head]; let n = body.length;
+  do { const b = n & 127; n >>= 7; out.push(b | (n ? 128 : 0)); } while (n);
+  return new Uint8Array([...out, ...body]);
+}
+class Link {
+  constructor(url) { this.url = url; this.ready = false; this.open(); }
+  open() {
+    clearTimeout(this.again); clearInterval(this.ping);
+    this.ready = false;
+    let buf = new Uint8Array(0);
+    const ws = this.ws = new WebSocket(this.url, 'mqtt');
+    ws.binaryType = 'arraybuffer';
+    const late = setTimeout(() => ws.close(), 12000);
+    ws.onopen = () => ws.send(packet(0x10, [...str('MQTT'), 4, 2, 0, 60, ...str('m' + rnd(8))]));
+    ws.onmessage = e => {
+      const d = new Uint8Array(e.data), b = new Uint8Array(buf.length + d.length);
+      b.set(buf); b.set(d, buf.length); buf = b;
+      for (;;) {
+        let n = 0, i = 1, sh = 0;
+        for (;;) { if (i >= buf.length) return; const x = buf[i++]; n |= (x & 127) << sh; sh += 7; if (!(x & 128)) break; if (sh > 21) return ws.close(); }
+        if (buf.length < i + n) return;
+        const kind = buf[0] >> 4, flag = buf[0] & 6, body = buf.slice(i, i + n);
+        buf = buf.slice(i + n);
+        if (kind === 2) { if (body[1]) return ws.close(); ws.send(packet(0x82, [0, 1, ...str(base + '/s'), 0])); }
+        else if (kind === 9) { clearTimeout(late); this.ready = true; this.ping = setInterval(() => ws.readyState === 1 && ws.send(new Uint8Array([0xc0, 0])), 25000); joined(this); }
+        else if (kind === 3) { const t = body[0] << 8 | body[1]; got(body.slice(2 + t + (flag ? 2 : 0))); }
+      }
+    };
+    ws.onclose = () => { clearTimeout(late); clearInterval(this.ping); if (this.ws !== ws) return; this.ready = false; this.again = setTimeout(() => this.open(), 3000); };
+  }
+  say(text) { if (this.ready && this.ws.readyState === 1) this.ws.send(packet(0x30, [...str(base + '/c'), ...enc.encode(text)])); }
+  stop() { const w = this.ws; this.ws = null; clearTimeout(this.again); clearInterval(this.ping); w && w.close(); }
+}
+
+async function joined(link) {
+  link.say(await seal({ do: 'ask' }, rnd(8)));
+  asked = asked || now();
+  for (const w of Object.values(waits)) if (w.state === 'busy') link.say(await seal({ do: 'wake', pc: w.i }, w.nonce));
+}
+async function got(data) {
+  let m; try { m = await unseal(data); } catch { return; }
+  if (!m) return;
+  if (!last || m.at >= last.at) last = m;
+  if (Math.abs(now() - m.at) < 100) seen = now();
+  for (const w of Object.values(waits)) if (w.state === 'busy' && m.obj.done === w.nonce) { w.state = 'sent'; w.at = now(); navigator.vibrate && navigator.vibrate(30); }
+  draw();
+}
+
+// ── 켜기 ──
+async function wake(i) {
+  if (waits[i] && waits[i].state === 'busy') return;
+  const w = waits[i] = { i, state: 'busy', nonce: rnd(8), at: now() };
+  draw();
+  for (let n = 0; n < 5 && w.state === 'busy'; n++) {        // 같은 번호로 다시 보낸다. C3는 한 번만 받는다
+    const text = await seal({ do: 'wake', pc: i }, w.nonce);
+    links.forEach(l => l.say(text));
+    for (let k = 0; k < 16 && w.state === 'busy'; k++) await new Promise(r => setTimeout(r, 250));
+  }
+  if (w.state === 'busy') { w.state = 'fail'; w.at = now(); }
+  draw();
+}
+
+function draw() {
+  if (!conf) return;
+  const up = links.some(l => l.ready), live = seen && now() - seen < 400;
+  $('dot').className = live ? 'good' : up && asked && now() - asked > 8 ? 'bad' : '';
+  $('note').textContent = live ? '사무실 C3와 연결됨' : !navigator.onLine ? '폰이 인터넷에 안 이어져 있습니다' : !up ? '연결하는 중' :
+    now() - asked < 8 ? 'C3를 부르는 중' : last ? `C3가 대답하지 않습니다(${ago(now() - last.at)} 전까지 살아 있었음)` : 'C3가 대답하지 않습니다';
+  conf.p.forEach((name, i) => {
+    const b = $('list').children[i], w = waits[i], s = w ? now() - w.at : 0;
+    b.className = 'pc' + (w ? ' ' + w.state : '');
+    b.disabled = !!w && w.state === 'busy';
+    b.querySelector('span').textContent = !w ? '눌러서 켜기' : w.state === 'busy' ? '신호를 보내는 중' : w.state === 'fail' ? '신호를 못 보냈습니다. 다시 눌러 주세요' :
+      s < 150 ? `신호를 보냈습니다. 켜지기까지 1–2분 (${Math.round(s)}초째)` : '신호를 보냈습니다. 아직 꺼져 있으면 다시 누르기';
+  });
+}
+
+async function start(d) {
+  conf = d;
+  links.forEach(l => l.stop());
+  key = await crypto.subtle.importKey('raw', Uint8Array.from(d.k.match(/../g), x => parseInt(x, 16)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  base = (await mac('topic')).slice(0, 32);
+  $('list').replaceChildren(...d.p.map((name, i) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'pc';
+    b.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v9"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg><div><b></b><span></span></div>';
+    b.querySelector('b').textContent = name;
+    b.onclick = () => wake(i);
+    return b;
+  }));
+  $('list').hidden = false; $('join').hidden = true;
+  last = null; seen = asked = 0; waits = {};
+  links = BROKERS.map(u => new Link(u));
+  draw();
+}
+
+function boot(code) {
+  let d = readCode(code);
+  if (d) {
+    try { localStorage.setItem('power', JSON.stringify(d)); } catch {}
+    // 안드로이드는 주소에서 열쇠를 지운다. 아이폰은 홈 화면 아이콘이 저장소를 따로 쓰므로 주소에 남겨 둬야 아이콘으로도 열린다
+    if (!APPLE) history.replaceState(null, '', location.pathname);
+  } else { try { d = JSON.parse(localStorage.getItem('power')); } catch {} }
+  if (d && d.k && d.p) start(d);
+  else { $('join').hidden = false; $('list').hidden = true; $('note').textContent = '연결되지 않음'; }
+  return !!d;
+}
+$('save').onclick = () => { $('err').textContent = readCode($('code').value) ? '' : '연결 주소가 아닙니다. QR 창의 [주소 복사]로 복사한 글을 붙여 넣어 주세요.'; if (!$('err').textContent) boot($('code').value); };
+addEventListener('hashchange', () => { if (readCode(location.hash)) boot(location.hash); });
+document.addEventListener('visibilitychange', () => {        // 폰을 다시 켜면 끊긴 연결을 새로 잇는다
+  if (document.visibilityState !== 'visible' || !conf) return;
+  seen = 0; asked = now();
+  links.forEach(l => l.open());
+  draw();
+});
+setInterval(draw, 1000);
+setInterval(async () => { if (conf && document.visibilityState === 'visible') { const t = await seal({ do: 'ask' }, rnd(8)); links.forEach(l => l.say(t)); } }, 120000);
+boot(location.hash);
+</script>
+</body>
+</html>
